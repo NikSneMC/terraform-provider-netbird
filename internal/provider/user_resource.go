@@ -4,7 +4,9 @@
 package provider
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -40,6 +42,11 @@ type User struct {
 	client *netbird.Client
 }
 
+type userResourceModel struct {
+	UserModel
+	ExternalID types.String `tfsdk:"external_id"`
+}
+
 // UserModel describes the resource data model.
 type UserModel struct {
 	Id            types.String `tfsdk:"id"`
@@ -65,6 +72,11 @@ func (r *User) Schema(ctx context.Context, req resource.SchemaRequest, resp *res
 		MarkdownDescription: "Invite and Manage Users, see [NetBird Docs](https://docs.netbird.io/how-to/add-users-to-your-network) for more information, existing users should be imported.",
 
 		Attributes: map[string]schema.Attribute{
+			"external_id": schema.StringAttribute{
+				Optional:            true,
+				MarkdownDescription: "Provision an existing external subject instead of inviting a user. Must match the bound user ID.",
+				Validators:          []validator.String{stringvalidator.LengthAtLeast(1)},
+			},
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The unique identifier of a user",
 				Computed:            true,
@@ -175,8 +187,35 @@ func userAPIToTerraform(ctx context.Context, user *api.User, data *UserModel) di
 	return ret
 }
 
+func (r *User) provision(ctx context.Context, data userResourceModel) (*api.User, error) {
+	if data.ExternalID.IsUnknown() || data.ExternalID.ValueString() == "" || data.IsServiceUser.ValueBool() || data.IsBlocked.ValueBool() {
+		return nil, fmt.Errorf("external_id requires a known ID and a human account without an explicit block")
+	}
+	body, err := json.Marshal(struct {
+		ExternalID string   `json:"external_id"`
+		Role       string   `json:"role"`
+		AutoGroups []string `json:"auto_groups"`
+	}{data.ExternalID.ValueString(), data.Role.ValueString(), stringListDefault(ctx, data.AutoGroups, []string{})})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := r.client.NewRequest(ctx, "POST", "/api/users/provision", bytes.NewReader(body), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var user api.User
+	if err := json.NewDecoder(resp.Body).Decode(&user); err != nil {
+		return nil, err
+	}
+	if user.Id != data.ExternalID.ValueString() || user.IsServiceUser == nil || *user.IsServiceUser || user.IsCurrent == nil || user.Issued == nil {
+		return nil, fmt.Errorf("invalid external user response")
+	}
+	return &user, nil
+}
+
 func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var data UserModel
+	var data userResourceModel
 
 	// Read Terraform plan data into the model
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
@@ -193,13 +232,19 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 		Name:          stringDefaultPointer(data.Name, nil),
 	}
 
-	user, err := r.client.Users.Create(ctx, userReq)
+	var user *api.User
+	var err error
+	if data.ExternalID.IsNull() {
+		user, err = r.client.Users.Create(ctx, userReq)
+	} else {
+		user, err = r.provision(ctx, data)
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error creating user", err.Error())
 		return
 	}
 
-	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data)...)
+	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data.UserModel)...)
 
 	if resp.Diagnostics.HasError() {
 		return
@@ -210,7 +255,7 @@ func (r *User) Create(ctx context.Context, req resource.CreateRequest, resp *res
 }
 
 func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
-	var data UserModel
+	var data userResourceModel
 
 	// Read Terraform prior state data into the model
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
@@ -226,7 +271,7 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 	}
 	for _, u := range users {
 		if u.Id == data.Id.ValueString() {
-			resp.Diagnostics.Append(userAPIToTerraform(ctx, &u, &data)...)
+			resp.Diagnostics.Append(userAPIToTerraform(ctx, &u, &data.UserModel)...)
 
 			if resp.Diagnostics.HasError() {
 				return
@@ -242,12 +287,27 @@ func (r *User) Read(ctx context.Context, req resource.ReadRequest, resp *resourc
 }
 
 func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var data UserModel
+	var data userResourceModel
 
 	// Read Terraform plan data into the model
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
 
 	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	var prior userResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &prior)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if (!prior.ExternalID.IsNull() && data.ExternalID.IsNull()) || (!data.ExternalID.IsNull() && (data.ExternalID.ValueString() != prior.Id.ValueString() || prior.IsServiceUser.ValueBool())) {
+		resp.Diagnostics.AddError("Invalid external identity", "Cannot detach or rebind an existing account. Import the correct user instead.")
+		return
+	}
+	if !data.ExternalID.IsNull() && prior.Role.Equal(data.Role) && prior.AutoGroups.Equal(data.AutoGroups) && prior.IsBlocked.Equal(data.IsBlocked) {
+		prior.ExternalID = data.ExternalID
+		resp.Diagnostics.Append(resp.State.Set(ctx, &prior)...)
 		return
 	}
 
@@ -267,7 +327,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 		return
 	}
 
-	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data)...)
+	resp.Diagnostics.Append(userAPIToTerraform(ctx, user, &data.UserModel)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -285,7 +345,7 @@ func (r *User) Update(ctx context.Context, req resource.UpdateRequest, resp *res
 }
 
 func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
-	var data UserModel
+	var data userResourceModel
 
 	// Read Terraform prior state data into the model
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
@@ -294,6 +354,10 @@ func (r *User) Delete(ctx context.Context, req resource.DeleteRequest, resp *res
 		return
 	}
 
+	if !data.ExternalID.IsNull() {
+		resp.Diagnostics.AddError("External identity protected", "Remove the binding from state explicitly instead of deleting the identity.")
+		return
+	}
 	err := r.client.Users.Delete(ctx, data.Id.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Error deleting User", err.Error())
