@@ -36,6 +36,8 @@ Then commit the changes to `go.mod` and `go.sum`.
 
 Check usage in [docs](./docs/index.md).
 
+- [Exit node resource](./docs/resources/exit_node.md) and [data source](./docs/data-sources/exit_node.md) require NetBird Management 0.86 or later.
+
 ## Developing the Provider
 
 If you wish to work on the provider, you'll first need [Go](http://www.golang.org) installed on your machine (see [Requirements](#requirements) above).
